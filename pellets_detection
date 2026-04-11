@@ -1,0 +1,539 @@
+"""
+============================================================
+  ION EXCHANGE PELLET DETECTION & DEFECT CLASSIFICATION
+  ── Defect criteria (your approach):                    ──
+      1. Color non-uniformity inside the circle          ──
+      2. Non-circular / irregular shape                  ──
+  ── Output: timestamped folder per run                  ──
+============================================================
+
+  Output structure:
+  pellet_outputs/
+  └── Run_001__2025-06-10__14-32-05/
+      ├── pellet_annotated.png
+      ├── pellet_histogram.png
+      ├── pellet_report.csv
+      └── pellet_summary.txt
+============================================================
+"""
+
+import cv2
+import numpy as np
+import csv
+import os
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from tkinter import Tk
+from tkinter.filedialog import askopenfilename
+from datetime import datetime
+
+# ─────────────────────────────────────────────────────────
+#  DETECTION PARAMETERS  (calibrated from your images)
+# ─────────────────────────────────────────────────────────
+DP         = 1.4      # HoughCircles accumulator ratio
+MIN_DIST   = 128.5      # Min distance between circle centres (px)
+PARAM1     = 105      # Canny high threshold inside HoughCircles
+PARAM2     = 50       # Accumulator threshold  (lower = more circles)
+MIN_RADIUS = 40       # Smallest expected pellet radius (px) 60 
+MAX_RADIUS = 180      # Largest  expected pellet radius (px) 150    
+
+# ─────────────────────────────────────────────────────────
+#  DEFECT THRESHOLDS  (derived from pixel-level analysis)
+# ─────────────────────────────────────────────────────────
+# 1. Color / intensity uniformity inside the pellet
+#    CLAHE-enhanced std-dev of pixels inside circle
+#    Good pellets → low std  |  Damaged → high std (colour patch, stain)
+STD_UNIFORMITY_THRESHOLD = 13.84   # pixels above this → non-uniform (defective)  10.84
+
+# 2. Shape circularity — edge consistency around perimeter
+#    We sample 36 gradient-magnitude points on the circle boundary
+#    CV (std/mean) of those edge strengths:
+#      low  CV → smooth, consistent edge  → circular (good)
+#      high CV → broken/irregular edge    → non-circular (defective)
+EDGE_CV_THRESHOLD = 1.8           # above this → non-circular (defective) 1.20
+
+# ─────────────────────────────────────────────────────────
+#  PREPROCESSING
+# ─────────────────────────────────────────────────────────
+CLAHE_CLIP = 6.0 #### 6.0
+CLAHE_GRID = 8 ###8
+
+# ─────────────────────────────────────────────────────────
+#  OUTPUT ROOT
+# ─────────────────────────────────────────────────────────
+OUTPUT_ROOT = "pellet_outputs"
+
+
+# ═════════════════════════════════════════════════════════
+#  HELPER — unique timestamped run folder
+# ═════════════════════════════════════════════════════════
+def create_run_folder(root: str):
+    os.makedirs(root, exist_ok=True)
+    existing = [
+        d for d in os.listdir(root)
+        if os.path.isdir(os.path.join(root, d)) and d.startswith("Run_")
+    ]
+    nums = []
+    for name in existing:
+        try:
+            nums.append(int(name.split("_")[1]))
+        except (IndexError, ValueError):
+            pass
+    run_num = (max(nums) + 1) if nums else 1
+    ts      = datetime.now().strftime("%Y-%m-%d__%H-%M-%S")
+    folder  = os.path.join(root, f"Run_{run_num:03d}__{ts}")
+    os.makedirs(folder, exist_ok=True)
+    return folder, run_num
+
+
+# ═════════════════════════════════════════════════════════
+#  DEFECT CHECK FUNCTIONS
+# ═════════════════════════════════════════════════════════
+def check_color_uniformity(enhanced_gray, mask, std_threshold):
+    """
+    Returns (is_defective, std_value).
+    Computes std-dev of CLAHE-enhanced pixel intensities inside the pellet mask.
+    High std → colour patches / stains → defective.
+    """
+    pixels = enhanced_gray[mask == 255]
+    if len(pixels) < 10:
+        return False, 0.0
+    std_val = float(np.std(pixels))
+    return std_val > std_threshold, std_val
+
+
+def check_circularity(enhanced_gray, cx, cy, r, cv_threshold):
+    """
+    Returns (is_defective, edge_cv).
+    Samples gradient magnitude at 36 points around the circle boundary.
+    High coefficient-of-variation → uneven / broken edge → non-circular → defective.
+    """
+    h, w = enhanced_gray.shape
+    angles = np.linspace(0, 2 * np.pi, 36, endpoint=False)
+    strengths = []
+    for angle in angles:
+        px = int(cx + r * np.cos(angle))
+        py = int(cy + r * np.sin(angle))
+        if 1 <= py < h - 1 and 1 <= px < w - 1:
+            gx = float(enhanced_gray[py, min(px + 1, w - 1)]) - \
+                 float(enhanced_gray[py, max(px - 1, 0)])
+            gy = float(enhanced_gray[min(py + 1, h - 1), px]) - \
+                 float(enhanced_gray[max(py - 1, 0), px])
+            strengths.append(np.sqrt(gx ** 2 + gy ** 2))
+
+    if not strengths:
+        return False, 0.0
+    arr    = np.array(strengths)
+    cv_val = float(np.std(arr) / (np.mean(arr) + 1e-6))
+    return cv_val > cv_threshold, cv_val
+
+
+# ═════════════════════════════════════════════════════════
+#  STEP 1 — Run folder + image selection
+# ═════════════════════════════════════════════════════════
+RUN_FOLDER, RUN_NUMBER = create_run_folder(OUTPUT_ROOT)
+print(f"\n{'='*56}")
+print(f"  RUN #{RUN_NUMBER:03d}  —  Output → {RUN_FOLDER}")
+print(f"{'='*56}\n")
+
+Tk().withdraw()
+image_path = askopenfilename(title="Select Ion Exchange Pellet Image")
+if not image_path:
+    print("No image selected!")
+    exit()
+
+image = cv2.imread(image_path)
+if image is None:
+    print("Error loading image!")
+    exit()
+
+output = image.copy()
+
+OUT_IMAGE   = os.path.join(RUN_FOLDER, "pellet_annotated.png")
+OUT_REPORT  = os.path.join(RUN_FOLDER, "pellet_report.csv")
+OUT_HIST    = os.path.join(RUN_FOLDER, "pellet_histogram.png")
+OUT_SUMMARY = os.path.join(RUN_FOLDER, "pellet_summary.txt")
+
+
+# ═════════════════════════════════════════════════════════
+#  STEP 2 — Preprocessing
+# ═════════════════════════════════════════════════════════
+gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+# CLAHE: local contrast enhancement (essential — your images have very low contrast)
+clahe    = cv2.createCLAHE(clipLimit=CLAHE_CLIP, tileGridSize=(CLAHE_GRID, CLAHE_GRID))
+enhanced = clahe.apply(gray)
+
+# equalizeHist kept for HoughCircles (matches your original pipeline)
+eq_gray = cv2.equalizeHist(gray)
+blur    = cv2.GaussianBlur(eq_gray, (9, 9), 2)
+
+
+# ═════════════════════════════════════════════════════════
+#  STEP 3 — HoughCircles  (your original parameters)
+# ═════════════════════════════════════════════════════════
+circles = cv2.HoughCircles(
+    blur,
+    cv2.HOUGH_GRADIENT,
+    dp=DP,
+    minDist=MIN_DIST,
+    param1=PARAM1,
+    param2=PARAM2,
+    minRadius=MIN_RADIUS,
+    maxRadius=MAX_RADIUS,
+)
+
+final_circles = []
+
+if circles is not None:
+    circles = np.around(circles).astype(int).reshape(-1, 3)
+
+    # Remove radius outliers
+    radii = circles[:, 2]
+    med_r = np.median(radii)
+    circles = circles[np.abs(radii - med_r) < 2 * np.std(radii)]
+
+    # Sort largest first, then remove overlaps
+    circles = sorted(circles.tolist(), key=lambda c: c[2], reverse=True)
+    for x, y, r in circles:
+        keep = True
+        for fx, fy, fr in final_circles:
+            if np.sqrt((x - fx) ** 2 + (y - fy) ** 2) < 15:
+                keep = False
+                break
+        if keep:
+            final_circles.append((x, y, r))
+
+
+# ═════════════════════════════════════════════════════════
+#  STEP 4 — Defect classification + annotation
+# ═════════════════════════════════════════════════════════
+pellet_data   = []
+radii_px      = []
+damaged_count = 0
+good_count    = 0
+pellet_id     = 1
+
+for x, y, r in final_circles:
+
+    # Build filled circular mask
+    mask = np.zeros(gray.shape, dtype=np.uint8)
+    cv2.circle(mask, (x, y), max(r - 5, 3), 255, -1)
+
+    # ── Criterion 1: Color / intensity uniformity ────────
+    is_nonuniform, std_val = check_color_uniformity(
+        enhanced, mask, STD_UNIFORMITY_THRESHOLD
+    )
+
+    # ── Criterion 2: Shape circularity ──────────────────
+    is_noncircular, edge_cv = check_circularity(
+        enhanced, x, y, r, EDGE_CV_THRESHOLD
+    )
+
+    # ── Combined verdict ─────────────────────────────────
+    is_defective = is_nonuniform or is_noncircular
+
+    if is_defective:
+        damaged_count += 1
+        color  = (0, 0, 255)       # Red
+        status = "Defective"
+        # Build reason tag
+        reasons = []
+        if is_nonuniform:  reasons.append("Color")
+        if is_noncircular: reasons.append("Shape")
+        defect_reason = "+".join(reasons)
+    else:
+        good_count += 1
+        color         = (0, 255, 0)    # Green
+        status        = "Good"
+        defect_reason = "—"
+
+    radii_px.append(r)
+
+    # ── Draw circle outline ──────────────────────────────
+    cv2.circle(output, (x, y), r, color, 2)
+    cv2.circle(output, (x, y), 3, color, -1)
+
+    # ── Pellet ID (above circle) ─────────────────────────
+    label_y = y - r - 8 if y - r - 8 > 12 else y + r + 18
+    cv2.putText(output, f"P{pellet_id}",
+                (x - 14, label_y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.50, color, 1, cv2.LINE_AA)
+
+    # ── Radius in pixels (inside circle) ────────────────
+    cv2.putText(output, f"r={r}px",
+                (x - 24, y + 6),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+
+    # ── Status (below circle) ────────────────────────────
+    status_y = (y + r + 16
+                if y + r + 16 < output.shape[0] - 5
+                else y - r - 20)
+    cv2.putText(output, status,
+                (x - 28, status_y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.38,
+                (0, 0, 200) if is_defective else (0, 200, 0),
+                1, cv2.LINE_AA)
+
+    # ── Defect reason tag (for defective only) ───────────
+    if is_defective and defect_reason != "—":
+        cv2.putText(output, f"[{defect_reason}]",
+                    (x - 30, status_y + 14),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.33,
+                    (80, 80, 255), 1, cv2.LINE_AA)
+
+    pellet_data.append({
+        "Pellet ID"     : pellet_id,
+        "Radius (px)"   : r,
+        "Diameter (px)" : r * 2,
+        "Intensity STD" : round(std_val, 3),
+        "Edge CV"       : round(edge_cv, 3),
+        "Defect Reason" : defect_reason,
+        "Status"        : status,
+    })
+    pellet_id += 1
+
+
+# ═════════════════════════════════════════════════════════
+#  STEP 5 — Summary statistics
+# ═════════════════════════════════════════════════════════
+total       = len(final_circles)
+defect_rate = round(damaged_count / total * 100, 1) if total else 0
+
+avg_r = round(float(np.mean(radii_px)), 1) if radii_px else 0
+std_r = round(float(np.std(radii_px)),  1) if radii_px else 0
+min_r = min(radii_px) if radii_px else 0
+max_r = max(radii_px) if radii_px else 0
+
+color_defects = sum(1 for p in pellet_data if "Color" in p["Defect Reason"])
+shape_defects = sum(1 for p in pellet_data if "Shape" in p["Defect Reason"])
+both_defects  = sum(1 for p in pellet_data if "Color" in p["Defect Reason"]
+                                           and "Shape" in p["Defect Reason"])
+
+
+# ═════════════════════════════════════════════════════════
+#  STEP 6 — Summary panel stitched below image
+# ═════════════════════════════════════════════════════════
+h, w = output.shape[:2]
+panel_h = 100
+panel   = np.zeros((panel_h, w, 3), dtype=np.uint8)
+panel[:] = (20, 20, 20)
+cv2.line(panel, (0, 0), (w, 0), (70, 70, 70), 1)
+
+# Row 1 — run info
+cv2.putText(panel,
+            f"Run #{RUN_NUMBER:03d}  |  {datetime.now().strftime('%Y-%m-%d  %H:%M:%S')}  |  "
+            f"{os.path.basename(image_path)}",
+            (10, 22),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (160, 160, 160), 1, cv2.LINE_AA)
+
+# Row 2 — quality summary
+items_r2 = [
+    (f"Total: {total}",              (220, 220, 220)),
+    (f"Good: {good_count}",          (0, 220, 0)),
+    (f"Defective: {damaged_count}",  (60, 60, 255)),
+    (f"Rate: {defect_rate}%",        (0, 210, 255)),
+    (f"Color def: {color_defects}",  (100, 100, 255)),
+    (f"Shape def: {shape_defects}",  (180, 100, 255)),
+    (f"Both: {both_defects}",        (200, 80, 200)),
+]
+step = w // len(items_r2)
+for i, (txt, col) in enumerate(items_r2):
+    cv2.putText(panel, txt, (i * step + 8, 58),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.47, col, 1, cv2.LINE_AA)
+
+# Row 3 — size stats (pixels)
+cv2.putText(panel,
+            f"Radius (px)  →  avg: {avg_r}   std: {std_r}   "
+            f"min: {min_r}   max: {max_r}   "
+            f"Diameter avg: {round(avg_r*2,1)} px",
+            (10, 90),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (180, 180, 180), 1, cv2.LINE_AA)
+
+final_image = np.vstack([output, panel])
+
+
+# ═════════════════════════════════════════════════════════
+#  STEP 7 — Histogram + Pie chart
+# ═════════════════════════════════════════════════════════
+diameters_px = [r * 2 for r in radii_px]
+
+if diameters_px:
+    fig, axes = plt.subplots(1, 3, figsize=(16, 5), facecolor="#111111")
+    fig.suptitle(f"Run #{RUN_NUMBER:03d} — Ion Exchange Pellet Analysis",
+                 color="white", fontsize=14, y=1.01)
+
+    # ── Diameter distribution histogram ──────────────────
+    ax1 = axes[0]
+    ax1.set_facecolor("#1a1a1a")
+    mean_d = float(np.mean(diameters_px))
+    n, bins, patches = ax1.hist(diameters_px, bins=8,
+                                edgecolor="white", linewidth=0.8)
+    for patch, left in zip(patches, bins[:-1]):
+        patch.set_facecolor("#00cc66" if left >= mean_d * 0.90 else "#3399ff")
+    ax1.axvline(mean_d, color="yellow", linestyle="--", linewidth=1.5,
+                label=f"Mean: {mean_d:.1f} px")
+    ax1.axvline(mean_d + float(np.std(diameters_px)),
+                color="orange", linestyle=":", linewidth=1.2,
+                label=f"σ = {float(np.std(diameters_px)):.1f} px")
+    ax1.axvline(mean_d - float(np.std(diameters_px)),
+                color="orange", linestyle=":", linewidth=1.2)
+    for count, left in zip(n, bins[:-1]):
+        if count > 0:
+            ax1.text(left + (bins[1]-bins[0])/2, count + 0.15,
+                     str(int(count)), ha="center", va="bottom",
+                     color="white", fontsize=9, fontweight="bold")
+    ax1.set_title("Pellet Diameter Distribution (px)", color="white", fontsize=12)
+    ax1.set_xlabel("Diameter (pixels)", color="white")
+    ax1.set_ylabel("Count", color="white")
+    ax1.tick_params(colors="white")
+    ax1.legend(facecolor="#222", labelcolor="white", fontsize=9)
+    for sp in ax1.spines.values(): sp.set_edgecolor("#444")
+
+    # ── Quality pie chart ─────────────────────────────────
+    ax2 = axes[1]
+    ax2.set_facecolor("#1a1a1a")
+    if total > 0:
+        wedges, txts, autotxts = ax2.pie(
+            [good_count, damaged_count],
+            labels=[f"Good\n{good_count}", f"Defective\n{damaged_count}"],
+            colors=["#00cc66", "#ff3333"],
+            autopct="%1.1f%%", startangle=140,
+            explode=(0.04, 0.10),
+            textprops={"color": "white", "fontsize": 11},
+            wedgeprops={"edgecolor": "#111", "linewidth": 2}
+        )
+        for at in autotxts:
+            at.set_fontsize(12)
+    ax2.set_title("Good vs Defective", color="white", fontsize=12)
+
+    # ── Defect breakdown bar chart ────────────────────────
+    ax3 = axes[2]
+    ax3.set_facecolor("#1a1a1a")
+    defect_categories = ["Color only", "Shape only", "Both"]
+    color_only  = color_defects - both_defects
+    shape_only  = shape_defects - both_defects
+    defect_vals = [color_only, shape_only, both_defects]
+    bars = ax3.bar(defect_categories, defect_vals,
+                   color=["#ff6666", "#aa66ff", "#ff44aa"],
+                   edgecolor="white", linewidth=0.8)
+    for bar, val in zip(bars, defect_vals):
+        if val > 0:
+            ax3.text(bar.get_x() + bar.get_width()/2,
+                     bar.get_height() + 0.15, str(val),
+                     ha="center", va="bottom",
+                     color="white", fontsize=12, fontweight="bold")
+    ax3.set_title("Defect Breakdown", color="white", fontsize=12)
+    ax3.set_ylabel("Count", color="white")
+    ax3.tick_params(colors="white")
+    for sp in ax3.spines.values(): sp.set_edgecolor("#444")
+
+    plt.tight_layout(pad=2.5)
+    plt.savefig(OUT_HIST, dpi=150, bbox_inches="tight", facecolor="#111111")
+    plt.close()
+    print("  Histogram saved.")
+
+
+# ═════════════════════════════════════════════════════════
+#  STEP 8 — CSV report
+# ═════════════════════════════════════════════════════════
+fields = ["Pellet ID", "Radius (px)", "Diameter (px)",
+          "Intensity STD", "Edge CV", "Defect Reason", "Status"]
+with open(OUT_REPORT, "w", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(pellet_data)
+print("  CSV report saved.")
+
+
+# ═════════════════════════════════════════════════════════
+#  STEP 9 — Text summary
+# ═════════════════════════════════════════════════════════
+lines = [
+    "=" * 56,
+    "  ION EXCHANGE PELLET ANALYSIS REPORT",
+    f"  Run Number       : #{RUN_NUMBER:03d}",
+    f"  Timestamp        : {datetime.now().strftime('%Y-%m-%d  %H:%M:%S')}",
+    f"  Source Image     : {os.path.basename(image_path)}",
+    "=" * 56,
+    f"  Total Pellets    : {total}",
+    f"  Good             : {good_count}",
+    f"  Defective        : {damaged_count}",
+    f"  Defect Rate      : {defect_rate}%",
+    "-" * 56,
+    f"  Defect Breakdown :",
+    f"    Color non-uniform only : {color_defects - both_defects}",
+    f"    Shape irregular  only  : {shape_defects - both_defects}",
+    f"    Both criteria          : {both_defects}",
+    "-" * 56,
+    f"  Pellet Size (px) :",
+    f"    Avg Radius  : {avg_r} px  (Avg Dia: {round(avg_r*2,1)} px)",
+    f"    Std Dev     : {std_r} px",
+    f"    Min Radius  : {min_r} px",
+    f"    Max Radius  : {max_r} px",
+    "-" * 56,
+    f"  Thresholds used  :",
+    f"    Intensity STD threshold : {STD_UNIFORMITY_THRESHOLD}",
+    f"    Edge CV threshold       : {EDGE_CV_THRESHOLD}",
+    "=" * 56,
+    "",
+    f"  {'ID':<5} {'Radius(px)':<12} {'Dia(px)':<10} "
+    f"{'IntSTD':<10} {'EdgeCV':<10} {'Reason':<14} Status",
+    "-" * 56,
+]
+for row in pellet_data:
+    lines.append(
+        f"  {str(row['Pellet ID']):<5} "
+        f"{str(row['Radius (px)']):<12} "
+        f"{str(row['Diameter (px)']):<10} "
+        f"{str(row['Intensity STD']):<10} "
+        f"{str(row['Edge CV']):<10} "
+        f"{row['Defect Reason']:<14} "
+        f"{row['Status']}"
+    )
+lines += ["=" * 56, ""]
+
+with open(OUT_SUMMARY, "w") as f:
+    f.write("\n".join(lines))
+print("  Summary saved.")
+
+
+# ═════════════════════════════════════════════════════════
+#  STEP 10 — Save annotated image
+# ═════════════════════════════════════════════════════════
+cv2.imwrite(OUT_IMAGE, final_image)
+print("  Annotated image saved.")
+
+
+# ═════════════════════════════════════════════════════════
+#  STEP 11 — Console summary
+# ═════════════════════════════════════════════════════════
+print(f"\n{'='*56}")
+print(f"  Run #{RUN_NUMBER:03d} complete")
+print(f"{'='*56}")
+print(f"  Total Pellets    : {total}")
+print(f"  ✅ Good          : {good_count}")
+print(f"  ❌ Defective     : {damaged_count}  ({defect_rate}%)")
+print(f"     ├─ Color only : {color_defects - both_defects}")
+print(f"     ├─ Shape only : {shape_defects - both_defects}")
+print(f"     └─ Both       : {both_defects}")
+print(f"  Avg Diameter     : {round(avg_r*2,1)} px  (radius {avg_r} px)")
+print(f"{'─'*56}")
+print(f"  Saved to: {RUN_FOLDER}/")
+print(f"    ├── pellet_annotated.png")
+print(f"    ├── pellet_histogram.png")
+print(f"    ├── pellet_report.csv")
+print(f"    └── pellet_summary.txt")
+print(f"{'='*56}\n")
+
+
+# ═════════════════════════════════════════════════════════
+#  STEP 12 — Display
+# ═════════════════════════════════════════════════════════
+dh, dw = final_image.shape[:2]
+scale  = min(1280 / dw, 800 / dh, 1.0)
+disp   = cv2.resize(final_image, (int(dw * scale), int(dh * scale)))
+cv2.imshow(f"Run #{RUN_NUMBER:03d} — Pellet Detection  (press any key to exit)", disp)
+cv2.waitKey(0)
+cv2.destroyAllWindows()
